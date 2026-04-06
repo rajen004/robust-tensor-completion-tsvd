@@ -278,7 +278,8 @@ def robust_tensor_completion(
 def _run_tests():
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-    from core.compat_workItem3 import get_dft_matrix, compute_psnr
+    from core.transforms import get_dft_matrix
+    from core.metrics import compute_psnr
 
     passed = 0
     failed = 0
