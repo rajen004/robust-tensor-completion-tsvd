@@ -31,7 +31,8 @@ import matplotlib.pyplot as plt
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from core.tensor_ops import t_svt, tubal_rank, frobenius_norm, tensor_nuclear_norm
-from core.compat_person3 import get_transform, compute_psnr, compute_rse, compute_ssim
+from core.transforms import get_transform
+from core.metrics import compute_psnr, compute_rse, compute_ssim
 from loaders.loader_hyper import load_hyperspectral, generate_synthetic_hyperspectral
 
 
