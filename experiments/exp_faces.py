@@ -7,8 +7,8 @@ Robust tensor completion experiments on face image data.
 Experiment grid: 3 transforms x 2 sampling ratios x 2 corruption ratios = 12 runs
 
 Transforms       : DFT, Wavelet (Haar), Data-driven
-Sampling ratios  : 60%, 80%
-Corruption ratios: 10%, 30%
+Sampling ratios  : 50%, 70%
+Corruption ratios: 10%, 20%
 
 Outputs (saved to results/faces/{subject}/):
   - PSNR/RSE/Rank results table  (CSV + printed)
@@ -48,7 +48,7 @@ from loaders.loader_faces import load_faces, generate_synthetic_faces, discover_
 # ---------------------------------------------------------------------------
 
 TRANSFORM_NAMES = ['dft', 'wavelet', 'data_driven']
-SAMPLE_RATIOS   = [0.60, 0.80]
+SAMPLE_RATIOS   = [0.50, 0.70]
 CORRUPT_RATIOS  = [0.10, 0.20]
 SEED = 42
 
@@ -60,7 +60,6 @@ def _condition_label(sr, cr):
 def _matlab_default_lam(transform_name: str, n1: int, n2: int, n3: int) -> float:
     """
     Regularization weight:
-      DFT        : mu = 2 / sqrt(max(n1,n2) * n3)   (MATLAB Demo.m)
       Wavelet    : mu = 5 / sqrt(max(n1,n2) * n3)   (empirically tuned)
       Data-driven: mu = 5 / sqrt(max(n1,n2) * n3)
     """
@@ -77,8 +76,6 @@ def _svt_thresh_scale(transform_name: str, n3: int) -> float:
 
 # ---------------------------------------------------------------------------
 # Single experiment run
-# ---------------------------------------------------------------------------
-
 def run_single(tensor_true, sample_ratio, corrupt_ratio,
                transform_name, seed=42, verbose=False,
                mean_subtract=False, lam_scale=1.0):
