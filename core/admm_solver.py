@@ -21,7 +21,6 @@ Dependencies:
 import numpy as np
 from core.tensor_ops import t_svt, frobenius_norm, tensor_nuclear_norm
 
-
 # ---------------------------------------------------------------------------
 # 1. soft_threshold  (proximal of l1 norm)
 # ---------------------------------------------------------------------------
@@ -81,18 +80,17 @@ def generate_problem(
     """
     Generate a robust tensor completion problem from ground truth.
 
-    Steps:
-      a) Sample Omega: each entry observed independently with P(obs) = sample_ratio
-      b) Among observed entries, corrupt a fraction = corrupt_ratio
-      c) Corrupted values are uniform random in [-C, C] where C = max(|tensor_true|)
-      d) S_true is nonzero only at corrupted observed positions
-      e) M_observed = P_Omega(tensor_true + S_true)
+        MATLAB Demo.m-aligned generation:
+            a) Sample exactly round(sample_ratio * N) observed entries (random permutation)
+            b) Generate sparse corruption on the full tensor with density=corrupt_ratio
+            c) Corruption values are Uniform(0, 1), matching sptenrand default range
+            d) Build observed tensor as M_observed = P_Omega(tensor_true + S_true)
 
     Parameters
     ----------
     tensor_true    : (n1, n2, n3) ground truth tensor
     sample_ratio   : float in (0, 1], fraction of entries to observe
-    corrupt_ratio  : float in [0, 1), fraction of observed entries to corrupt
+    corrupt_ratio  : float in [0, 1), sparse corruption density on full tensor
     seed           : int, random seed for reproducibility
 
     Returns
@@ -104,26 +102,26 @@ def generate_problem(
     rng = np.random.default_rng(seed)
     shape = tensor_true.shape
 
-    # (a) Random sampling mask
-    Omega = rng.random(shape) < sample_ratio
+    total = int(np.prod(shape))
 
-    # (b) Select corrupted positions among observed entries
-    C = float(np.max(np.abs(tensor_true)))
-    n_obs = int(Omega.sum())
-    n_corrupt = int(corrupt_ratio * n_obs)
+    # (a) MATLAB-style fixed-count sampling mask via random permutation.
+    k_obs = int(round(sample_ratio * total))
+    obs_idx = rng.permutation(total)[:k_obs]
+    Omega = np.zeros(total, dtype=bool)
+    Omega[obs_idx] = True
+    Omega = Omega.reshape(shape)
 
-    obs_indices = np.argwhere(Omega)
-    corrupt_sel = rng.choice(len(obs_indices), n_corrupt, replace=False)
-    corrupt_indices = obs_indices[corrupt_sel]
+    # (b,c) Sparse corruption over full tensor (sptenrand-like values in [0, 1]).
+    k_corrupt = int(round(corrupt_ratio * total))
+    corrupt_idx = rng.choice(total, size=k_corrupt, replace=False)
+    S_true = np.zeros(total, dtype=np.float64)
+    S_true[corrupt_idx] = rng.random(k_corrupt)
+    S_true = S_true.reshape(shape)
 
-    # (c) Create sparse corruption tensor
-    S_true = np.zeros(shape)
-    for idx in corrupt_indices:
-        S_true[tuple(idx)] = rng.uniform(-C, C)
-
-    # (d) Build observed tensor
-    M_observed = np.zeros(shape)
-    M_observed[Omega] = (tensor_true + S_true)[Omega]
+    # (d) Build observed tensor.
+    M_observed = np.zeros(shape, dtype=np.float64)
+    ZZ = tensor_true + S_true
+    M_observed[Omega] = ZZ[Omega]
 
     return M_observed, Omega, S_true
 
@@ -142,6 +140,7 @@ def robust_tensor_completion(
     mu_max: float = 1e6,
     max_iter: int = 500,
     tol: float = 5e-4,
+    svt_thresh_scale: float = 1.0,
     verbose: bool = False
 ) -> tuple:
     """
@@ -160,7 +159,7 @@ def robust_tensor_completion(
 
     Each iteration:
       1. Mbar update: Mbar = L + E - Z/beta;  Mbar[Omega] = M_observed[Omega]
-      2. L update:    L = t_svt(Mbar + Z/beta - E, 1/beta, Phi)
+      2. L update:    L = t_svt(Mbar + Z/beta - E, svt_thresh_scale/beta, Phi)
       3. M update:    M = L + E - Z/beta;  M[Omega] = M_observed[Omega]
       4. E update:    E = soft_threshold(M + Z/beta - L, lam/beta)
       5. Z update:    Z = Z - gamma * beta * (L + E - M)
@@ -171,13 +170,20 @@ def robust_tensor_completion(
     M_observed : (n1, n2, n3) observed tensor (0 at unobserved positions)
     Omega      : (n1, n2, n3) boolean mask (True = observed)
     Phi        : (n3, n3) unitary transform matrix
-    lam        : float, sparsity regularization weight
-                 (default: 2/sqrt(max(n1,n2)*n3), matching MATLAB reference)
+    lam        : float, sparsity regularization weight.
+                 If None, defaults to 2/sqrt(max(n1,n2)*n3).
     beta       : float, ADMM penalty parameter (default: 0.05)
     gamma      : float, dual step size (default: 1.618, over-relaxation)
     mu_max     : float, unused (kept for API compatibility)
     max_iter   : int, maximum iterations
     tol        : float, KKT convergence tolerance
+    svt_thresh_scale : float, SVT threshold multiplier.
+                 MATLAB's TNN.m uses unnormalized FFT which inflates
+                 singular values by sqrt(n3), making the effective SVT
+                 threshold = 1/(beta*sqrt(n3)).  In our unitary framework
+                 this is achieved by setting svt_thresh_scale = 1/sqrt(n3)
+                 for DFT.  For orthogonal transforms (wavelet, data-driven),
+                 use 1.0 (default), matching MATLAB's UTNN.m.
     verbose    : bool, print progress every 50 iterations
 
     Returns
@@ -217,7 +223,7 @@ def robust_tensor_completion(
         Mbar[Omega] = M_observed[Omega]
 
         # ---- Step 2: L update (t-SVT proximal of TNN) ----
-        L = t_svt(Mbar + Z / beta - E, 1.0 / beta, Phi)
+        L = t_svt(Mbar + Z / beta - E, svt_thresh_scale / beta, Phi)
 
         # ---- Step 3: M update ----
         M = L + E - Z / beta
@@ -241,12 +247,14 @@ def robust_tensor_completion(
             print(f"      iter {it+1:4d}  rel={rel:.2e}  obj={obj:.4e}")
 
         # KKT convergence check (after 30 iterations, matching MATLAB)
-        if it > 30:
+        if it >= 30:
             # KKT residual for L (proximal stationarity)
-            eta_x = frobenius_norm(L - t_svt(L + Z, 1.0, Phi))
+            # MATLAB TNN.m uses threshold=1 (not 1/beta): prox_tnn(L+Z, 1)
+            eta_x = frobenius_norm(L - t_svt(L + Z, svt_thresh_scale, Phi))
             eta_x /= (1.0 + frobenius_norm(Z) + frobenius_norm(L))
 
             # KKT residual for E (proximal stationarity)
+            # MATLAB TNN.m uses threshold=mu (not mu/beta): prox_l1(Z+E, mu)
             eta_e = frobenius_norm(E - soft_threshold(Z + E, lam))
             eta_e /= (1.0 + frobenius_norm(Z) + frobenius_norm(E))
 
@@ -278,7 +286,8 @@ def robust_tensor_completion(
 def _run_tests():
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-    from core.compat_workItem3 import get_dft_matrix, compute_psnr
+    from core.transforms import get_dft_matrix
+    from core.metrics import compute_psnr
 
     passed = 0
     failed = 0

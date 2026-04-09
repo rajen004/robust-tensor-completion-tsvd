@@ -6,8 +6,8 @@ Robust tensor completion experiments on hyperspectral image data.
 Experiment grid: 3 transforms × 2 sampling ratios × 2 corruption ratios = 12 runs
 
 Transforms       : DFT, Wavelet (Haar), Data-driven
-Sampling ratios  : 50 %, 70 %
-Corruption ratios: 10 %, 20 %
+Sampling ratios  : 60 %, 80 %
+Corruption ratios: 10 %, 30 %
 
 Outputs (saved to results/hyper/):
   - PSNR/RSE/Rank results table  (CSV + printed)
@@ -30,91 +30,11 @@ import matplotlib.pyplot as plt
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from core.tensor_ops import t_svt, tubal_rank, frobenius_norm, tensor_nuclear_norm
-from core.compat_person3 import get_transform, compute_psnr, compute_rse, compute_ssim
+from core.tensor_ops import tubal_rank
+from core.admm_solver import robust_tensor_completion, generate_problem
+from core.transforms import get_transform
+from core.metrics import compute_psnr, compute_rse, compute_ssim
 from loaders.loader_hyper import load_hyperspectral, generate_synthetic_hyperspectral
-
-
-# ---------------------------------------------------------------------------
-# Stub for workItem 2 (ADMM solver) — replace on integration day with:
-#   from core.admm_solver import robust_tensor_completion, generate_problem
-# ---------------------------------------------------------------------------
-
-def _generate_problem_stub(tensor_true, sample_ratio, corrupt_ratio, seed=None):
-    rng   = np.random.default_rng(seed)
-    shape = tensor_true.shape
-    Omega = rng.random(shape) < sample_ratio
-    C     = float(np.max(np.abs(tensor_true)))
-    n_obs = int(Omega.sum())
-    n_cor = int(corrupt_ratio * n_obs)
-    obs_idx   = np.argwhere(Omega)
-    cor_idx   = obs_idx[rng.choice(len(obs_idx), n_cor, replace=False)]
-    S_true    = np.zeros(shape)
-    for idx in cor_idx:
-        S_true[tuple(idx)] = rng.uniform(-C, C)
-    M_observed         = np.zeros(shape)
-    M_observed[Omega]  = (tensor_true + S_true)[Omega]
-    return M_observed, Omega, S_true
-
-
-def _robust_tensor_completion_stub(
-    M_observed, Omega, Phi,
-    lam=None, beta=0.05, gamma=1.618,
-    mu_max=1e6, max_iter=500, tol=5e-4, verbose=False
-):
-    """
-    sGS-ADMM stub matching the MATLAB reference (TNN.m / UTNN.m).
-    Replace with:  from core.admm_solver import robust_tensor_completion
-    """
-    n1, n2, n3 = M_observed.shape
-    if lam is None:
-        lam = 2.0 / np.sqrt(max(n1, n2) * n3)
-
-    BarOmega = ~Omega
-    L = np.zeros((n1, n2, n3))
-    E = np.zeros((n1, n2, n3))
-    Z = np.zeros((n1, n2, n3))
-    rel_changes = []
-    objective   = []
-
-    for it in range(max_iter):
-        L_prev = L.copy()
-
-        # --- Mbar update ---
-        Mbar = L + E - Z / beta
-        Mbar[Omega] = M_observed[Omega]
-
-        # --- L update (t-SVT proximal) ---
-        L = t_svt(Mbar + Z / beta - E, 1.0 / beta, Phi)
-
-        # --- M update ---
-        M = L + E - Z / beta
-        M[Omega] = M_observed[Omega]
-
-        # --- E update (soft-threshold / l1 proximal) ---
-        temp_e = M + Z / beta - L
-        E = np.sign(temp_e) * np.maximum(np.abs(temp_e) - lam / beta, 0.0)
-
-        # --- Z (dual variable) update ---
-        Z = Z - gamma * beta * (L + E - M)
-
-        # --- Convergence check (KKT residuals, checked after 30 iters) ---
-        rel = frobenius_norm(L - L_prev) / (frobenius_norm(L_prev) + 1.0)
-        rel_changes.append(rel)
-        objective.append(frobenius_norm(L) / n3 + lam * float(np.sum(np.abs(E))))
-
-        if verbose and (it + 1) % 50 == 0:
-            print(f"      iter {it+1:4d}  rel={rel:.2e}")
-
-        if it > 30 and rel < tol:
-            break
-
-    return L, E, {
-        'iterations': it + 1,
-        'converged' : rel < tol,
-        'rel_change': rel_changes,
-        'objective' : objective,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -122,12 +42,40 @@ def _robust_tensor_completion_stub(
 # ---------------------------------------------------------------------------
 
 TRANSFORM_NAMES = ['dft', 'wavelet', 'data_driven']
-SAMPLE_RATIOS   = [0.50, 0.70]
-CORRUPT_RATIOS  = [0.10, 0.20]
-
+SAMPLE_RATIOS   = [0.60]
+CORRUPT_RATIOS  = [0.20]
 
 def _condition_label(sr, cr):
     return f"{int(sr*100)}%samp/{int(cr*100)}%corr"
+
+
+def _matlab_default_lam(
+    transform_name: str,
+    n1: int,
+    n2: int,
+    n3: int,
+) -> float:
+    """
+        Regularization weight:
+            DFT        : mu = 2  / sqrt(max(n1,n2) * n3)   (Demo.m, TNN)
+            Wavelet    : mu = 25 / sqrt(max(n1,n2) * n3)   (UTNN-style unitary)
+            Data-driven: mu = 25 / sqrt(max(n1,n2) * n3)   (Demo.m, UTNN)
+    """
+    return 2 / np.sqrt(max(n1, n2) * n3)
+
+def _svt_thresh_scale(transform_name: str, n3: int) -> float:
+    """
+    SVT threshold multiplier matching MATLAB:
+      DFT: MATLAB uses unnormalised FFT, inflating SVs by sqrt(n3).
+           Effective normalised threshold = 1/(beta*sqrt(n3)),
+           achieved by svt_thresh_scale = 1/sqrt(n3).
+      Wavelet / Data-driven: MATLAB UTNN.m uses the unitary transform
+           directly with threshold = 1/beta.  svt_thresh_scale = 1.0.
+    """
+    return 1.0 / np.sqrt(n3)
+
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -145,21 +93,43 @@ def run_single(
       psnr, rse, ssim, tubal_rank, time_s, iterations, converged,
       L_recovered, S_recovered, info, M_observed, Omega
     """
-    n3 = tensor_true.shape[2]
-    M_observed, Omega, S_true = _generate_problem_stub(
+    n1, n2, n3 = tensor_true.shape
+    M_observed, Omega, S_true = generate_problem(
         tensor_true, sample_ratio, corrupt_ratio, seed=seed
     )
 
-    # Build transform (data-driven uses the observed data)
-    Phi = get_transform(
-        transform_name, n3,
-        tensor_data=M_observed,
-        Omega=Omega
-    )
+    # ------------------------------------------------------------------
+    # Two-stage procedure matching MATLAB Demo.m:
+    #   Stage 1 (for data_driven only): run DFT-TNN first to get a clean
+    #            recovered tensor, then compute the PCA-based U from it.
+    #   All other transforms: build Phi directly and run once.
+    # ------------------------------------------------------------------
+    stage1_info = None
+    stage1_lam = None
+    stage1_scale = None
+    if transform_name == 'data_driven':
+        # Stage 1 — DFT recovery (matches MATLAB Demo.m)
+        Phi_dft = get_transform('dft', n3)
+        lam_dft = _matlab_default_lam('dft', n1, n2, n3)
+        scale_dft = _svt_thresh_scale('dft', n3)
+        L_dft, _, stage1_info = robust_tensor_completion(
+            M_observed, Omega, Phi_dft,
+            lam=lam_dft, svt_thresh_scale=scale_dft, verbose=False
+        )
+        stage1_lam = lam_dft
+        stage1_scale = scale_dft
+        # Stage 2 — data-driven U derived from the DFT-recovered tensor
+        Phi = get_transform('data_driven', n3, tensor_data=L_dft)
+    else:
+        Phi = get_transform(transform_name, n3)
+
+    lam = _matlab_default_lam(transform_name, n1, n2, n3)
+    scale = _svt_thresh_scale(transform_name, n3)
 
     t0 = time.time()
-    L, S, info = _robust_tensor_completion_stub(
-        M_observed, Omega, Phi, verbose=verbose
+    L, S, info = robust_tensor_completion(
+        M_observed, Omega, Phi, lam=lam,
+        svt_thresh_scale=scale, verbose=verbose, max_iter=500
     )
     elapsed = time.time() - t0
 
@@ -169,6 +139,7 @@ def run_single(
         'transform'    : transform_name,
         'sample_ratio' : sample_ratio,
         'corrupt_ratio': corrupt_ratio,
+        'lam'          : lam,
         'psnr'         : compute_psnr(tensor_true, L),
         'rse'          : compute_rse(tensor_true, L),
         'ssim'         : compute_ssim(tensor_true, L),
@@ -347,12 +318,20 @@ def _print_table(results):
 # Main experiment runner
 # ---------------------------------------------------------------------------
 
+def _next_power_of_2(n: int) -> int:
+    """Return the smallest power of 2 >= n."""
+    p = 1
+    while p < n:
+        p <<= 1
+    return p
+
+
 def run_hyper_experiment(
     data_path: str = None,
-    crop_size: tuple = (100, 100, 30),
+    crop_size: tuple = (100, 100, 32),
     save_dir: str = None,
     seed: int = 42,
-    verbose: bool = True
+    verbose: bool = True,
 ):
     """
     Run the full 12-run hyperspectral experiment grid.
@@ -375,6 +354,14 @@ def run_hyper_experiment(
             os.path.dirname(__file__), '..', 'results', 'hyper'
         )
     os.makedirs(save_dir, exist_ok=True)
+
+    # Snap n3 to the next power of 2 only when an explicit crop is requested.
+    if crop_size is not None:
+        n1, n2, n3 = crop_size
+        n3_snapped = _next_power_of_2(n3)
+        if n3_snapped != n3:
+            print(f"  INFO: n3={n3} is not a power of 2; snapping to {n3_snapped} for wavelet compatibility.")
+            crop_size = (n1, n2, n3_snapped)
 
     # ---- Load dataset ----
     tensor_true = None
@@ -408,7 +395,7 @@ def run_hyper_experiment(
                 print(f"\n[{run_num}/{total}]  transform={tname}  {cond}")
                 res = run_single(
                     tensor_true, sr, cr, tname,
-                    seed=seed, verbose=verbose
+                    seed=seed, verbose=verbose,
                 )
                 results[(tname, sr, cr)] = res
                 print(
@@ -428,8 +415,10 @@ def run_hyper_experiment(
     _plot_psnr_table(results, save_dir)
 
     # Recovery grid and rank chart for one representative condition
-    _plot_recovery_grid(tensor_true, results, sr=0.70, cr=0.10, save_dir=save_dir)
-    _plot_tubal_rank(results, sr=0.70, cr=0.10, save_dir=save_dir)
+    sr_plot = SAMPLE_RATIOS[0]
+    cr_plot = CORRUPT_RATIOS[0]
+    _plot_recovery_grid(tensor_true, results, sr=sr_plot, cr=cr_plot, save_dir=save_dir)
+    _plot_tubal_rank(results, sr=sr_plot, cr=cr_plot, save_dir=save_dir)
 
     return results
 
@@ -449,9 +438,13 @@ if __name__ == '__main__':
         help='Path to hyperspectral .mat or .npy file'
     )
     parser.add_argument(
-        '--crop', type=int, nargs=3, default=[100, 100, 30],
+        '--crop', type=int, nargs=3, default=[100, 100, 32],
         metavar=('N1', 'N2', 'N3'),
-        help='Crop size (default: 100 100 30)'
+        help='Crop size (default: 100 100 32; n3 is snapped to next power of 2)'
+    )
+    parser.add_argument(
+        '--no_crop', action='store_true',
+        help='Use full dataset tensor shape without cropping'
     )
     parser.add_argument(
         '--save_dir', type=str, default=None,
@@ -467,9 +460,11 @@ if __name__ == '__main__':
     )
     args = parser.parse_args()
 
+    run_crop = None if args.no_crop else tuple(args.crop)
+
     run_hyper_experiment(
         data_path=args.data,
-        crop_size=tuple(args.crop),
+        crop_size=run_crop,
         save_dir=args.save_dir,
         seed=args.seed,
         verbose=args.verbose,

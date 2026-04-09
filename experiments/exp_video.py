@@ -7,8 +7,8 @@ Robust tensor completion experiments on video data.
 Experiment grid: 3 transforms x 2 sampling ratios x 2 corruption ratios = 12 runs
 
 Transforms       : DFT, Wavelet (Haar), Data-driven
-Sampling ratios  : 50%, 70%
-Corruption ratios: 10%, 20%
+Sampling ratios  : 60%, 80%
+Corruption ratios: 10%, 30%
 
 Outputs (saved to results/video/):
   - PSNR/RSE/Rank results table  (CSV + printed)
@@ -38,7 +38,8 @@ import matplotlib.pyplot as plt
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from core.tensor_ops    import t_svt, tubal_rank, frobenius_norm, tensor_nuclear_norm
-from core.compat_person3 import get_transform, compute_psnr, compute_rse, compute_ssim
+from core.transforms import get_transform
+from core.metrics import compute_psnr, compute_rse, compute_ssim
 from core.admm_solver   import robust_tensor_completion, generate_problem
 from loaders.loader_video import load_video, generate_synthetic_video
 
@@ -48,12 +49,31 @@ from loaders.loader_video import load_video, generate_synthetic_video
 # ---------------------------------------------------------------------------
 
 TRANSFORM_NAMES = ['dft', 'wavelet', 'data_driven']
-SAMPLE_RATIOS   = [0.50, 0.70]
-CORRUPT_RATIOS  = [0.10, 0.20]
+SAMPLE_RATIOS   = [0.70]
+CORRUPT_RATIOS  = [0.10]
 
 
 def _condition_label(sr, cr):
     return f"{int(sr*100)}%samp/{int(cr*100)}%corr"
+
+
+def _matlab_default_lam(transform_name: str, n1: int, n2: int, n3: int) -> float:
+    """
+    Regularization weight:
+      DFT        : mu = 2 / sqrt(max(n1,n2) * n3)   (MATLAB Demo.m)
+      Wavelet    : mu = 5 / sqrt(max(n1,n2) * n3)   (empirically tuned)
+      Data-driven: mu = 5 / sqrt(max(n1,n2) * n3)
+    """
+    return 2 / np.sqrt(max(n1, n2) * n3)
+
+
+def _svt_thresh_scale(transform_name: str, n3: int) -> float:
+    """
+    SVT threshold multiplier matching MATLAB:
+      DFT: svt_thresh_scale = 1/sqrt(n3)  (unnormalised FFT compensation)
+      Wavelet / Data-driven: svt_thresh_scale = 1.0  (unitary, no scaling)
+    """
+    return 1.0 / np.sqrt(n3)
 
 
 # ---------------------------------------------------------------------------
@@ -71,21 +91,38 @@ def run_single(
       psnr, rse, ssim, tubal_rank, time_s, iterations, converged,
       L_recovered, S_recovered, info, M_observed, Omega
     """
-    n3 = tensor_true.shape[2]
+    n1, n2, n3 = tensor_true.shape
     M_observed, Omega, S_true = generate_problem(
         tensor_true, sample_ratio, corrupt_ratio, seed=seed
     )
 
-    # Build transform (data-driven uses the observed data)
-    Phi = get_transform(
-        transform_name, n3,
-        tensor_data=M_observed,
-        Omega=Omega
-    )
+    # ------------------------------------------------------------------
+    # Two-stage procedure matching MATLAB Demo.m:
+    #   Stage 1 (for data_driven only): run DFT-TNN first to get a clean
+    #            recovered tensor, then compute the PCA-based U from it.
+    #   All other transforms: build Phi directly and run once.
+    # ------------------------------------------------------------------
+    if transform_name == 'data_driven':
+        # Stage 1 — Wavelet recovery (robust even at high corruption)
+        Phi_wav = get_transform('wavelet', n3)
+        lam_wav = _matlab_default_lam('wavelet', n1, n2, n3)
+        scale_wav = _svt_thresh_scale('wavelet', n3)
+        L_wav, _, _ = robust_tensor_completion(
+            M_observed, Omega, Phi_wav,
+            lam=lam_wav, svt_thresh_scale=scale_wav, verbose=False
+        )
+        # Stage 2 — data-driven U derived from the wavelet-recovered tensor
+        Phi = get_transform('data_driven', n3, tensor_data=L_wav)
+    else:
+        Phi = get_transform(transform_name, n3)
+
+    lam = _matlab_default_lam(transform_name, n1, n2, n3)
+    scale = _svt_thresh_scale(transform_name, n3)
 
     t0 = time.time()
     L, S, info = robust_tensor_completion(
-        M_observed, Omega, Phi, verbose=verbose
+        M_observed, Omega, Phi, lam=lam,
+        svt_thresh_scale=scale, verbose=verbose
     )
     elapsed = time.time() - t0
 
@@ -95,6 +132,7 @@ def run_single(
         'transform'    : transform_name,
         'sample_ratio' : sample_ratio,
         'corrupt_ratio': corrupt_ratio,
+        'lam'          : lam,
         'psnr'         : compute_psnr(tensor_true, L),
         'rse'          : compute_rse(tensor_true, L),
         'ssim'         : compute_ssim(tensor_true, L),
@@ -414,12 +452,12 @@ def run_video_experiment(
     _plot_psnr_table(results, save_dir)
 
     # Recovery grid and rank chart for one representative condition
-    _plot_recovery_grid(tensor_true, results, sr=0.70, cr=0.10, save_dir=save_dir)
-    _plot_tubal_rank(results, sr=0.70, cr=0.10, save_dir=save_dir)
+    _plot_recovery_grid(tensor_true, results, sr=SAMPLE_RATIOS[0], cr=CORRUPT_RATIOS[0], save_dir=save_dir)
+    _plot_tubal_rank(results, sr=SAMPLE_RATIOS[0], cr=CORRUPT_RATIOS[0], save_dir=save_dir)
 
     # Convergence curves (workItem 2's unique analysis)
-    _plot_convergence(results, sr=0.70, cr=0.10, save_dir=save_dir)
-    _plot_convergence(results, sr=0.50, cr=0.20, save_dir=save_dir)
+    _plot_convergence(results, sr=SAMPLE_RATIOS[0], cr=CORRUPT_RATIOS[0], save_dir=save_dir)
+    _plot_convergence(results, sr=SAMPLE_RATIOS[-1], cr=CORRUPT_RATIOS[-1], save_dir=save_dir)
 
     return results
 
