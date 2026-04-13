@@ -1,15 +1,3 @@
-"""
-core/transforms.py
-Unitary transform constructions for transformed t-SVD.
-
-Provides three transform families:
-  1. DFT (Discrete Fourier Transform)
-  2. Wavelet (Haar, db2, db4, etc. via PyWavelets)
-  3. Data-driven (PCA on tensor tubes)
-
-All returned matrices are (n3, n3) complex128 and unitary: Phi^H @ Phi ≈ I.
-"""
-
 import numpy as np
 import pywt
 

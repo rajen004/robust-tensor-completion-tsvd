@@ -1,24 +1,5 @@
-# -*- coding: utf-8 -*-
 """
-experiments/exp_faces.py
-========================
 Robust tensor completion experiments on face image data.
-
-Experiment grid: 3 transforms x 2 sampling ratios x 2 corruption ratios = 12 runs
-
-Transforms       : DFT, Wavelet (Haar), Data-driven
-Sampling ratios  : 50%, 70%
-Corruption ratios: 10%, 20%
-
-Outputs (saved to results/faces/{subject}/):
-  - PSNR/RSE/Rank results table  (CSV + printed)
-  - Recovered face image grids: Original | Observed | DFT | Wavelet | Data-driven
-  - Convergence curves: rel_change vs iteration for all 3 transforms
-  - Tubal rank bar chart across 3 transforms
-
-Integration:
-  Uses real imports from all core modules (tensor_ops, transforms, metrics,
-  admm_solver).  No stubs.
 """
 
 import os
@@ -30,16 +11,12 @@ import matplotlib
 matplotlib.use('Agg')   # non-interactive backend
 import matplotlib.pyplot as plt
 
-# ---------------------------------------------------------------------------
-# Imports
-# ---------------------------------------------------------------------------
-
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from core.tensor_ops   import tubal_rank, frobenius_norm
-from core.transforms    import get_transform
-from core.metrics       import compute_psnr, compute_rse, compute_ssim
-from core.admm_solver   import robust_tensor_completion, generate_problem
+from core.tensor_ops import tubal_rank
+from core.transforms import get_transform
+from core.metrics import compute_psnr, compute_rse, compute_ssim
+from core.admm_solver import robust_tensor_completion, generate_problem
 from loaders.loader_faces import load_faces, generate_synthetic_faces, discover_datasets
 
 
@@ -48,9 +25,8 @@ from loaders.loader_faces import load_faces, generate_synthetic_faces, discover_
 # ---------------------------------------------------------------------------
 
 TRANSFORM_NAMES = ['dft', 'wavelet', 'data_driven']
-SAMPLE_RATIOS   = [0.50, 0.70]
-CORRUPT_RATIOS  = [0.10, 0.20]
-SEED = 42
+SAMPLE_RATIOS = [0.60, 0.80]
+CORRUPT_RATIOS = [0.10, 0.20]
 
 
 def _condition_label(sr, cr):
@@ -58,150 +34,65 @@ def _condition_label(sr, cr):
 
 
 def _matlab_default_lam(transform_name: str, n1: int, n2: int, n3: int) -> float:
-    """
-    Regularization weight:
-      Wavelet    : mu = 5 / sqrt(max(n1,n2) * n3)   (empirically tuned)
-      Data-driven: mu = 5 / sqrt(max(n1,n2) * n3)
-    """
-    return 2 / np.sqrt(max(n1, n2) * n3)
+    if transform_name == 'dft':
+        return 5 / np.sqrt(max(n1, n2) * n3)
+    else:
+        return 8 / np.sqrt(max(n1, n2) * n3)
 
 
 def _svt_thresh_scale(transform_name: str, n3: int) -> float:
-    """
-    SVT threshold multiplier matching MATLAB:
-      DFT: svt_thresh_scale = 1/sqrt(n3)  (unnormalised FFT compensation)
-      Wavelet / Data-driven: svt_thresh_scale = 1.0  (unitary, no scaling)
-    """
-    return 1.0 / np.sqrt(n3)
-
-# ---------------------------------------------------------------------------
-# Single experiment run
+    return 1.0
 def run_single(tensor_true, sample_ratio, corrupt_ratio,
-               transform_name, seed=42, verbose=False,
-               mean_subtract=False, lam_scale=1.0):
-    """
-    One complete experiment run.
-
-    Parameters
-    ----------
-    tensor_true    : ground-truth tensor (n1, n2, n3)
-    sample_ratio   : fraction of entries observed
-    corrupt_ratio  : fraction of observed entries corrupted
-    transform_name : 'dft', 'wavelet', or 'data_driven'
-    seed           : random seed
-    verbose        : print per-iteration ADMM info
-    mean_subtract  : if True, subtract per-pixel mean across slices before
-                     solving (makes tensor more low-rank), then add back.
-                     NOTE: can hurt when observations are sparse/corrupted.
-    lam_scale      : multiplier for the default lambda.  >1 = more sparse
-                     penalty, <1 = more low-rank penalty.
-
-    Returns a dict with:
-      psnr, rse, ssim, tubal_rank, time_s, iterations, converged,
-      L_recovered, S_recovered, info, M_observed, Omega
-    """
+               transform_name, seed=42, verbose=False):
     n1, n2, n3 = tensor_true.shape
-
-    # Generate corrupted + incomplete problem
     M_observed, Omega, S_true = generate_problem(
         tensor_true, sample_ratio, corrupt_ratio, seed=seed
     )
 
-    # --- Mean subtraction pre-processing ---
-    # Subtracting the mean face makes the residual much more low-rank,
-    # which is exactly what nuclear-norm minimisation exploits.
-    # IMPORTANT: only subtract from observed entries; unobserved must stay 0.
-    if mean_subtract:
-        # Compute mean only from observed entries per pixel
-        mean_face = np.zeros((n1, n2), dtype=np.float64)
-        count     = np.zeros((n1, n2), dtype=np.float64)
-        for k in range(n3):
-            mask_k = Omega[:, :, k]
-            mean_face[mask_k] += M_observed[:, :, k][mask_k]
-            count[mask_k] += 1
-        count[count == 0] = 1  # avoid division by zero
-        mean_face /= count
-
-        # Subtract mean ONLY from observed entries (unobserved stay 0)
-        M_centered = M_observed.copy()
-        for k in range(n3):
-            mask_k = Omega[:, :, k]
-            M_centered[:, :, k][mask_k] -= mean_face[mask_k]
-    else:
-        M_centered = M_observed
-        mean_face  = None
-
-    # ------------------------------------------------------------------
-    # Two-stage procedure matching MATLAB Demo.m:
-    #   Stage 1 (for data_driven only): run DFT-TNN first to get a clean
-    #            recovered tensor, then compute the PCA-based Phi from it.
-    #   All other transforms: build Phi directly and run once.
-    # ------------------------------------------------------------------
-    scale = _svt_thresh_scale(transform_name, n3)
-    lam_base = _matlab_default_lam(transform_name, n1, n2, n3)
-    lam = lam_base * lam_scale
-
     if transform_name == 'data_driven':
-        # Stage 1 — Wavelet recovery (robust even at high corruption)
-        Phi_wav = get_transform('wavelet', n3)
-        lam_wav = _matlab_default_lam('wavelet', n1, n2, n3) * lam_scale
-        scale_wav = _svt_thresh_scale('wavelet', n3)
-        L_wav, _, _ = robust_tensor_completion(
-            M_centered, Omega, Phi_wav,
-            lam=lam_wav, svt_thresh_scale=scale_wav, verbose=False
+        Phi_dft = get_transform('dft', n3)
+        lam_dft = _matlab_default_lam('dft', n1, n2, n3)
+        scale_dft = _svt_thresh_scale('dft', n3)
+        L_dft, _, _ = robust_tensor_completion(
+            M_observed, Omega, Phi_dft,
+            lam=lam_dft, svt_thresh_scale=scale_dft, verbose=False
         )
-        # Stage 2 — data-driven Phi derived from the wavelet-recovered tensor
-        Phi = get_transform('data_driven', n3, tensor_data=L_wav)
+        Phi = get_transform('data_driven', n3, tensor_data=L_dft)
     else:
-        Phi = get_transform(
-            transform_name, n3,
-            tensor_data=M_centered,
-            Omega=Omega
-        )
+        Phi = get_transform(transform_name, n3)
 
-    # Run real ADMM solver
+    lam = _matlab_default_lam(transform_name, n1, n2, n3)
+    scale = _svt_thresh_scale(transform_name, n3)
+
     t0 = time.time()
     L_out, S_out, info = robust_tensor_completion(
-        M_centered, Omega, Phi, lam=lam,
+        M_observed, Omega, Phi, lam=lam,
         svt_thresh_scale=scale, verbose=verbose
     )
     elapsed = time.time() - t0
 
-    # --- Add mean back ---
-    if mean_subtract and mean_face is not None:
-        for k in range(n3):
-            L_out[:, :, k] += mean_face
-
-    # Clip to valid range
-    L_out = np.clip(L_out, 0, 1)
-
     rank, _ = tubal_rank(L_out, Phi)
 
     return {
-        'transform'    : transform_name,
-        'sample_ratio' : sample_ratio,
+        'transform': transform_name,
+        'sample_ratio': sample_ratio,
         'corrupt_ratio': corrupt_ratio,
-        'psnr'         : compute_psnr(tensor_true, L_out),
-        'rse'          : compute_rse(tensor_true, L_out),
-        'ssim'         : compute_ssim(tensor_true, L_out),
-        'tubal_rank'   : rank,
-        'time_s'       : elapsed,
-        'iterations'   : info['iterations'],
-        'converged'    : info['converged'],
-        'L_recovered'  : L_out,
-        'S_recovered'  : S_out,
-        'info'         : info,
-        'M_observed'   : M_observed,
-        'Omega'        : Omega,
+        'psnr': compute_psnr(tensor_true, L_out),
+        'rse': compute_rse(tensor_true, L_out),
+        'ssim': compute_ssim(tensor_true, L_out),
+        'tubal_rank': rank,
+        'time_s': elapsed,
+        'iterations': info['iterations'],
+        'converged': info['converged'],
+        'L_recovered': L_out,
+        'S_recovered': S_out,
+        'info': info,
+        'M_observed': M_observed,
+        'Omega': Omega,
     }
 
 
-# ---------------------------------------------------------------------------
-# Plotting helpers
-# ---------------------------------------------------------------------------
-
 def _plot_psnr_table(results, save_dir):
-    """Grouped bar chart: PSNR by condition and transform."""
     fig, ax = plt.subplots(figsize=(10, 5))
     conditions   = [_condition_label(sr, cr)
                     for sr in SAMPLE_RATIOS for cr in CORRUPT_RATIOS]
@@ -243,11 +134,7 @@ def _plot_psnr_table(results, save_dir):
 
 
 def _plot_recovery_grid(tensor_true, results, sr, cr, save_dir):
-    """
-    Recovered face images for one condition:
-      rows = 4 selected slices, columns = Original | Observed | DFT | Wavelet | Data
-    """
-    n3        = tensor_true.shape[2]
+    n3 = tensor_true.shape[2]
     slice_ids = np.linspace(0, n3 - 1, 4, dtype=int)
     col_labels = ['Original', 'Observed'] + [t.upper() for t in TRANSFORM_NAMES]
     n_cols = len(col_labels)
@@ -270,12 +157,7 @@ def _plot_recovery_grid(tensor_true, results, sr, cr, save_dir):
             ax.imshow(np.clip(img, 0, 1), cmap='gray', vmin=0, vmax=1)
             ax.axis('off')
             if ri == 0:
-                if ci >= 2:
-                    tname = TRANSFORM_NAMES[ci - 2]
-                    psnr_val = results[(tname, sr, cr)]['psnr']
-                    ax.set_title(f'{label}\n({psnr_val:.1f} dB)', fontsize=9)
-                else:
-                    ax.set_title(label, fontsize=9)
+                ax.set_title(label, fontsize=9)
             if ci == 0:
                 ax.set_ylabel(f'Slice {k}', fontsize=8)
 
@@ -283,16 +165,13 @@ def _plot_recovery_grid(tensor_true, results, sr, cr, save_dir):
     fig.suptitle(f'Face Recovery - {cond}', fontsize=11)
     plt.tight_layout()
     fname = f"face_recovery_sr{int(sr*100)}_cr{int(cr*100)}.png"
-    path  = os.path.join(save_dir, fname)
+    path = os.path.join(save_dir, fname)
     plt.savefig(path, dpi=150)
     plt.close()
     print(f"  Saved: {path}")
 
 
 def _plot_convergence(results, sr, cr, save_dir):
-    """
-    Convergence curves: relative change and objective vs iteration.
-    """
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
 
     cond = _condition_label(sr, cr)
@@ -326,15 +205,14 @@ def _plot_convergence(results, sr, cr, save_dir):
 
     plt.tight_layout()
     fname = f"face_convergence_sr{int(sr*100)}_cr{int(cr*100)}.png"
-    path  = os.path.join(save_dir, fname)
+    path = os.path.join(save_dir, fname)
     plt.savefig(path, dpi=150)
     plt.close()
     print(f"  Saved: {path}")
 
 
-def _plot_tubal_rank(tensor_true, results, sr, cr, save_dir):
-    """Bar chart of tubal rank across transforms for one condition."""
-    ranks  = [results[(t, sr, cr)]['tubal_rank'] for t in TRANSFORM_NAMES]
+def _plot_tubal_rank(results, sr, cr, save_dir):
+    ranks = [results[(t, sr, cr)]['tubal_rank'] for t in TRANSFORM_NAMES]
     colors = ['#4C72B0', '#55A868', '#C44E52']
     fig, ax = plt.subplots(figsize=(5, 4))
     bars = ax.bar([t.upper() for t in TRANSFORM_NAMES], ranks,
@@ -355,7 +233,6 @@ def _plot_tubal_rank(tensor_true, results, sr, cr, save_dir):
 
 
 def _save_csv(results, save_dir):
-    """Write a CSV results table."""
     fieldnames = [
         'transform', 'sample_ratio', 'corrupt_ratio',
         'psnr', 'rse', 'ssim', 'tubal_rank', 'time_s',
@@ -367,23 +244,22 @@ def _save_csv(results, save_dir):
         writer.writeheader()
         for (tname, sr, cr), res in sorted(results.items()):
             writer.writerow({
-                'transform'    : tname,
-                'sample_ratio' : sr,
+                'transform': tname,
+                'sample_ratio': sr,
                 'corrupt_ratio': cr,
-                'psnr'         : f"{res['psnr']:.4f}",
-                'rse'          : f"{res['rse']:.6f}",
-                'ssim'         : f"{res['ssim']:.4f}",
-                'tubal_rank'   : res['tubal_rank'],
-                'time_s'       : f"{res['time_s']:.2f}",
-                'iterations'   : res['iterations'],
-                'converged'    : res['converged'],
+                'psnr': f"{res['psnr']:.4f}",
+                'rse': f"{res['rse']:.6f}",
+                'ssim': f"{res['ssim']:.4f}",
+                'tubal_rank': res['tubal_rank'],
+                'time_s': f"{res['time_s']:.2f}",
+                'iterations': res['iterations'],
+                'converged': res['converged'],
             })
     print(f"  Saved: {path}")
     return path
 
 
 def _print_table(results):
-    """Print a formatted results table to stdout."""
     header = (
         f"{'Transform':<14} {'Sampling':>9} {'Corrupt':>9} "
         f"{'PSNR(dB)':>10} {'RSE':>10} {'SSIM':>8} "
@@ -402,21 +278,10 @@ def _print_table(results):
         )
     print("=" * len(header) + "\n")
 
-
-# ---------------------------------------------------------------------------
-# Main experiment runner
-# ---------------------------------------------------------------------------
-
-def _run_one_dataset(tensor_true, label, save_dir, seed=42, verbose=False,
-                     mean_subtract=False, lam_scale=1.0):
-    """
-    Run the 12-experiment grid on one loaded tensor and save results
-    into save_dir/{label}/.
-    """
+def _run_one_dataset(tensor_true, label, save_dir, seed=42, verbose=False):
     out_dir = os.path.join(save_dir, label)
     os.makedirs(out_dir, exist_ok=True)
 
-    # ---- Ensure n_images is power of 2 for wavelet compatibility ----
     actual_n3 = tensor_true.shape[2]
     pow2 = 1
     while pow2 * 2 <= actual_n3:
@@ -426,12 +291,9 @@ def _run_one_dataset(tensor_true, label, save_dir, seed=42, verbose=False,
         tensor_true = tensor_true[:, :, :pow2]
 
     print(f"  Final tensor shape: {tensor_true.shape}")
-    print(f"  Value range: [{tensor_true.min():.3f}, {tensor_true.max():.3f}]")
-    print(f"  Mean subtraction: {mean_subtract},  Lambda scale: {lam_scale}")
 
-    # ---- 12-run grid ----
     results = {}
-    total   = len(TRANSFORM_NAMES) * len(SAMPLE_RATIOS) * len(CORRUPT_RATIOS)
+    total = len(TRANSFORM_NAMES) * len(SAMPLE_RATIOS) * len(CORRUPT_RATIOS)
     run_num = 0
 
     for sr in SAMPLE_RATIOS:
@@ -440,24 +302,18 @@ def _run_one_dataset(tensor_true, label, save_dir, seed=42, verbose=False,
                 run_num += 1
                 cond = _condition_label(sr, cr)
                 print(f"\n[{run_num}/{total}]  transform={tname}  {cond}")
-                res = run_single(
-                    tensor_true, sr, cr, tname,
-                    seed=seed, verbose=verbose,
-                    mean_subtract=mean_subtract, lam_scale=lam_scale
-                )
+                res = run_single(tensor_true, sr, cr, tname, seed=seed, verbose=verbose)
                 results[(tname, sr, cr)] = res
                 print(
                     f"  PSNR={res['psnr']:.2f} dB  RSE={res['rse']:.4f}  "
                     f"SSIM={res['ssim']:.4f}  rank={res['tubal_rank']}  "
                     f"iters={res['iterations']}  "
-                    f"{'CONVERGED' if res['converged'] else 'NOT CONVERGED'}  "
+                    f"({'CONVERGED' if res['converged'] else 'NOT CONVERGED'})  "
                     f"({res['time_s']:.1f}s)"
                 )
 
-    # ---- Print table ----
     _print_table(results)
 
-    # ---- Save outputs ----
     print("Saving outputs...")
     _save_csv(results, out_dir)
     _plot_psnr_table(results, out_dir)
@@ -466,9 +322,8 @@ def _run_one_dataset(tensor_true, label, save_dir, seed=42, verbose=False,
         for cr in CORRUPT_RATIOS:
             _plot_recovery_grid(tensor_true, results, sr, cr, out_dir)
 
-    _plot_tubal_rank(tensor_true, results, sr=0.70, cr=0.10, save_dir=out_dir)
-    _plot_convergence(results, sr=0.70, cr=0.10, save_dir=out_dir)
-    _plot_convergence(results, sr=0.50, cr=0.20, save_dir=out_dir)
+    _plot_tubal_rank(results, sr=SAMPLE_RATIOS[0], cr=CORRUPT_RATIOS[0], save_dir=out_dir)
+    _plot_convergence(results, sr=SAMPLE_RATIOS[0], cr=CORRUPT_RATIOS[0], save_dir=out_dir)
 
     print(f"\nResults saved to: {out_dir}/")
     return results
@@ -483,35 +338,7 @@ def run_face_experiment(
     save_dir: str = None,
     seed: int = 42,
     verbose: bool = False,
-    mean_subtract: bool = False,
-    lam_scale: float = 1.0,
 ):
-    """
-    Run the full 12-run face experiment grid.
-
-    Parameters
-    ----------
-    data_path      : path to a specific dataset dir, a parent dir containing
-                     multiple datasets (e.g. data/face/), or a .npy file.
-                     If None, falls back to synthetic faces.
-    subject        : subject folder name (e.g. 's1' for ORL, 'yaleB11' for Yale).
-                     If None, uses first available subject.
-    all_datasets   : if True and data_path is a parent dir, run experiments on
-                     ALL discovered datasets/subjects (each gets its own output
-                     subfolder).  If False, runs only on the first found.
-    resize         : (height, width) per image.
-    max_images     : max images to load per subject.
-    save_dir       : base directory for results (default: results/faces/).
-                     Each dataset/subject writes to save_dir/{label}/.
-    seed           : random seed.
-    verbose        : print per-iteration ADMM progress.
-    mean_subtract  : subtract per-pixel mean before solving (improves low-rank).
-    lam_scale      : multiplier for default lambda (tune per dataset).
-
-    Returns
-    -------
-    all_results : dict mapping label -> results dict
-    """
     if save_dir is None:
         save_dir = os.path.join(
             os.path.dirname(__file__), '..', 'results', 'faces'
@@ -548,8 +375,7 @@ def run_face_experiment(
                     print(f"  Loaded tensor shape: {tensor_true.shape}")
                     res = _run_one_dataset(
                         tensor_true, label, save_dir,
-                        seed=seed, verbose=verbose,
-                        mean_subtract=mean_subtract, lam_scale=lam_scale
+                        seed=seed, verbose=verbose
                     )
                     all_results[label] = res
                 except (FileNotFoundError, ValueError, ImportError) as e:
@@ -573,17 +399,14 @@ def run_face_experiment(
             label = subject or os.path.basename(data_path.rstrip('/'))
             res = _run_one_dataset(
                 tensor_true, label, save_dir,
-                seed=seed, verbose=verbose,
-                mean_subtract=mean_subtract, lam_scale=lam_scale
+                seed=seed, verbose=verbose
             )
             all_results[label] = res
             return all_results
         except (FileNotFoundError, ValueError, ImportError) as e:
             print(f"  WARNING: {e}")
 
-    # ---- Synthetic fallback ----
-    print(f"Using synthetic face tensor "
-          f"(shape {resize[0]}x{resize[1]}x{max_images}).")
+    print(f"Using synthetic face tensor (shape {resize[0]}x{resize[1]}x{max_images}).")
     print("  -> Provide --data path to face dataset for real results.")
     tensor_true = generate_synthetic_faces(
         height=resize[0], width=resize[1],
@@ -592,35 +415,28 @@ def run_face_experiment(
     print(f"  Synthetic tensor shape: {tensor_true.shape}")
     res = _run_one_dataset(
         tensor_true, 'synthetic', save_dir,
-        seed=seed, verbose=verbose,
-        mean_subtract=mean_subtract, lam_scale=lam_scale
+        seed=seed, verbose=verbose
     )
     all_results['synthetic'] = res
     return all_results
-
-
-# ---------------------------------------------------------------------------
-# CLI entry point
-# ---------------------------------------------------------------------------
 
 if __name__ == '__main__':
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Face dataset — robust tensor completion experiments"
+        description="Face robust tensor completion experiments"
     )
     parser.add_argument(
         '--data', type=str, default=None,
-        help='Path to face dataset root (e.g. data/face/ for all datasets, '
-             'or data/face/AT&T_ORL_Face_Dataset for one)'
+        help='Path to face dataset root or specific dataset'
     )
     parser.add_argument(
         '--subject', type=str, default=None,
-        help='Subject folder name (e.g. s1 for ORL, yaleB11 for Yale)'
+        help='Subject folder name (e.g. s1, yaleB11)'
     )
     parser.add_argument(
         '--all-datasets', action='store_true',
-        help='Run experiments on ALL discovered datasets/subjects'
+        help='Run on all discovered datasets'
     )
     parser.add_argument(
         '--resize', type=int, nargs=2, default=[96, 84],
@@ -633,7 +449,7 @@ if __name__ == '__main__':
     )
     parser.add_argument(
         '--save_dir', type=str, default=None,
-        help='Base directory for results (default: results/faces/)'
+        help='Results directory (default: results/faces/)'
     )
     parser.add_argument(
         '--seed', type=int, default=42,
@@ -641,16 +457,7 @@ if __name__ == '__main__':
     )
     parser.add_argument(
         '--verbose', action='store_true',
-        help='Print per-iteration ADMM progress'
-    )
-    parser.add_argument(
-        '--mean-sub', action='store_true',
-        help='Enable mean subtraction pre-processing (experimental)'
-    )
-    parser.add_argument(
-        '--lam-scale', type=float, default=1.0,
-        help='Lambda scaling factor (default: 1.0). '
-             '>1 = more sparse penalty, <1 = more low-rank penalty'
+        help='Print per-iteration progress'
     )
     args = parser.parse_args()
 
@@ -663,6 +470,4 @@ if __name__ == '__main__':
         save_dir=args.save_dir,
         seed=args.seed,
         verbose=args.verbose,
-        mean_subtract=args.mean_sub,
-        lam_scale=args.lam_scale,
     )

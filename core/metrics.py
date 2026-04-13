@@ -1,13 +1,3 @@
-"""
-core/metrics.py
-Evaluation metrics for tensor completion quality assessment.
-
-Provides:
-  - PSNR (Peak Signal-to-Noise Ratio)
-  - RSE  (Relative Squared Error)
-  - SSIM (Structural Similarity Index, per-slice average)
-"""
-
 import numpy as np
 
 
